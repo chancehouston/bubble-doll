@@ -57,7 +57,16 @@ export function draw(ctx: CanvasRenderingContext2D, sim: Sim, v: View, dt: numbe
 
 function drawBubble(ctx: CanvasRenderingContext2D, b: Bubble, time: number) {
   ctx.save();
-  ctx.translate(b.x + b.ox, b.y + b.oy);
+  ctx.translate(b.x + b.ox + b.pullX, b.y + b.oy + b.pullY);
+  // rubber band: stretched toward wherever it has been pulled
+  const pl = Math.hypot(b.pullX, b.pullY);
+  if (pl > 0.5) {
+    const pa = Math.atan2(b.pullY, b.pullX);
+    const st = Math.min(0.42, (pl / b.r) * 0.3);
+    ctx.rotate(pa);
+    ctx.scale(1 + st, 1 - st * 0.55);
+    ctx.rotate(-pa);
+  }
   // squash along the last impact direction
   const ang = Math.atan2(b.ny, b.nx);
   ctx.rotate(ang);

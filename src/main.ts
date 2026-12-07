@@ -1,4 +1,4 @@
-import { Sim } from "./sim.ts";
+import { Sim, type Bubble } from "./sim.ts";
 import { draw, type View } from "./render.ts";
 
 const canvas = document.getElementById("stage") as HTMLCanvasElement;
@@ -36,6 +36,18 @@ snapCamera();
 
 let pointerId = -1;
 let pointerSX = 0, pointerSY = 0;
+let heldBubble: Bubble | null = null;
+let downAt = 0, downSX = 0, downSY = 0, moved = 0;
+
+const popsEl = document.getElementById("pops")!;
+function showPops() {
+  popsEl.replaceChildren(...Array.from({ length: sim.tuning.tapPops }, (_, i) => {
+    const d = document.createElement("i");
+    if (i >= sim.popsLeft) d.className = "used";
+    return d;
+  }));
+  popsEl.setAttribute("aria-label", `${sim.popsLeft} pops left`);
+}
 
 function toWorld(sx: number, sy: number) {
   return { x: (sx - view.w / 2) / view.scale + view.cx, y: (sy - view.h / 2) / view.scale + view.cy };
@@ -45,8 +57,24 @@ canvas.addEventListener("pointerdown", (e) => {
   if (pointerId !== -1) return;
   const p = toWorld(e.clientX, e.clientY);
   const reach = e.pointerType === "touch" ? 46 : 26;
+  // She always wins: a finger on her grabs her, even with a bubble underneath.
   const i = sim.pick(p.x, p.y, reach);
-  if (i < 0) return;
+  if (i < 0) {
+    // otherwise, a bubble: hold and drag to stretch it, quick tap to pop it
+    const b = sim.bubbleUnder(p.x, p.y);
+    if (!b) return;
+    heldBubble = b;
+    downAt = performance.now();
+    downSX = e.clientX; downSY = e.clientY;
+    moved = 0;
+    pointerId = e.pointerId;
+    pointerSX = e.clientX; pointerSY = e.clientY;
+    sim.hold(b);
+    canvas.classList.add("grabbing");
+    try { canvas.setPointerCapture(e.pointerId); } catch { /* fine */ }
+    e.preventDefault();
+    return;
+  }
   pointerId = e.pointerId;
   pointerSX = e.clientX;
   pointerSY = e.clientY;
@@ -59,11 +87,23 @@ canvas.addEventListener("pointermove", (e) => {
   if (e.pointerId !== pointerId) return;
   pointerSX = e.clientX;
   pointerSY = e.clientY;
+  if (heldBubble) moved = Math.max(moved, Math.hypot(pointerSX - downSX, pointerSY - downSY));
 });
 function drop(e: PointerEvent) {
   if (e.pointerId !== pointerId) return;
   pointerId = -1;
   canvas.classList.remove("grabbing");
+  if (heldBubble) {
+    const b = heldBubble;
+    heldBubble = null;
+    sim.letGo(b); // if it was stretched, it snaps back
+    // a quick press and release without dragging is a tap
+    if (e.type === "pointerup" && performance.now() - downAt < 280 && moved < 10 && !b.popped) {
+      sim.tapPop(b);
+      showPops();
+    }
+    return;
+  }
   sim.release();
 }
 canvas.addEventListener("pointerup", drop);
@@ -71,10 +111,14 @@ canvas.addEventListener("pointercancel", drop);
 canvas.addEventListener("contextmenu", (e) => e.preventDefault());
 
 document.getElementById("again")!.addEventListener("click", () => {
+  heldBubble = null;
+  pointerId = -1;
   sim = new Sim((Math.random() * 1e6) | 0);
   snapCamera();
+  showPops();
   (window as any).__sim = sim;
 });
+showPops();
 
 // ---- main loop ----
 
@@ -85,6 +129,10 @@ function frame(now: number) {
 
   // While held, the camera stays put so you can swing her around the screen;
   // once released it drifts back to follow her.
+  if (heldBubble && !heldBubble.popped) {
+    // stretch follows the finger's travel on screen, whatever the camera does
+    sim.pullBubble(heldBubble, (pointerSX - downSX) / view.scale, (pointerSY - downSY) / view.scale);
+  }
   if (sim.grabbed >= 0) {
     const p = toWorld(pointerSX, pointerSY);
     sim.moveGrab(p.x, p.y);

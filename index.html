@@ -21,10 +21,18 @@
         width: 44px; height: 44px; border-radius: 22px; border: 0; background: rgba(255,255,255,.28); color: #fff;
         font: 22px/44px system-ui, sans-serif; padding: 0; -webkit-tap-highlight-color: transparent; }
       #again:active { background: rgba(255,255,255,.85); }
+      /* tap-pops left this round: three small pearls */
+      #pops { position: fixed; top: calc(24px + env(safe-area-inset-top)); left: calc(16px + env(safe-area-inset-left));
+        display: flex; gap: 7px; pointer-events: none; }
+      #pops i { width: 13px; height: 13px; border-radius: 50%; box-sizing: border-box;
+        background: radial-gradient(circle at 35% 30%, #fff, #f3d3ee 60%, #cbb6ee); border: 1px solid rgba(255,255,255,.8);
+        transition: opacity .3s, transform .3s; }
+      #pops i.used { opacity: .25; transform: scale(.7); background: none; }
     </style>
   </head>
   <body>
     <canvas id="stage"></canvas>
+    <div id="pops" role="status"></div>
     <button id="again" aria-label="Drop her again" title="Drop her again">↺</button>
     <script type="module" src="./src/main.ts"></script>
   </body>

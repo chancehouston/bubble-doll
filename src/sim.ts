@@ -12,9 +12,15 @@ export interface Tuning {
   bubbleSoftness: number; // compliance of bubble contact (bounce)
   contactDamping: number; // 1 / s, energy lost per contact
   friction: number; // slipperiness of bubble surfaces
-  bubbleChance: number; // chance a grid cell holds a bubble, at the top
-  bubbleChanceDeep: number; // the chance it levels off at far below (never a solid floor)
-  densityDepth: number; // world units over which it thickens (about 63% of the way by this depth)
+  bubbleChance: number; // chance a grid cell holds a bubble in the open clearings
+  bandChance: number; // the chance inside the first obstruction bands
+  bubbleChanceDeep: number; // the chance inside bands far below (never a solid floor)
+  bandLength: number; // typical world-unit spacing of bands and clearings
+  densityDepth: number; // world units over which bands thicken (about 63% of the way by this depth)
+  companionChance: number; // chance a bubble in the open has a second one close beside it
+  centerBias: number; // 0 = even spread, 1 = strongly favour her fall line
+  centerWidth: number; // half-width of the favoured lane, world units
+  tapPops: number; // bubbles the player may pop by tapping, per round
   bubbleMin: number; // smallest bubble radius
   bumperChance: number; // share of mid-sized bubbles that are pinball bumpers
   bumperPush: number; // gentle whole-body acceleration while a bumper swells, units / s^2
@@ -22,6 +28,9 @@ export interface Tuning {
   shiverSize: number; // how far a shiver moves the bubble, world units
   popAfterMin: number; // seconds caught before a bubble pops
   popAfterMax: number;
+  armSwapEvery: number; // seconds for the heavier arm to swap sides and back
+  legSwapEvery: number; // same for the legs, deliberately out of step with the arms
+  endSwapEvery: number; // seconds for head-first / feet-first bias to swap and return
   skyGap: number; // bubbles vanish this far above her deepest point
   breath: number; // fraction the torso length heaves
 }
@@ -36,9 +45,15 @@ export const defaultTuning: Tuning = {
   bubbleSoftness: 4.5e-4,
   contactDamping: 4,
   friction: 0.1,
-  bubbleChance: 0.2,
-  bubbleChanceDeep: 0.5,
-  densityDepth: 7000,
+  bubbleChance: 0.09,
+  bandChance: 0.25,
+  bubbleChanceDeep: 0.38,
+  bandLength: 1700,
+  densityDepth: 18000,
+  companionChance: 0.6,
+  centerBias: 1,
+  centerWidth: 150,
+  tapPops: 3,
   bubbleMin: 24,
   bumperChance: 0.2,
   bumperPush: 1050,
@@ -46,6 +61,9 @@ export const defaultTuning: Tuning = {
   shiverSize: 1.7,
   popAfterMin: 15,
   popAfterMax: 25,
+  armSwapEvery: 14,
+  legSwapEvery: 23,
+  endSwapEvery: 37,
   skyGap: 620,
   breath: 0.035,
 };
@@ -76,6 +94,16 @@ export interface Bubble {
   shDx: number;
   shDy: number;
   shNext: number; // seconds until the next spontaneous shiver
+  // rubber band: where the player has pulled it, and how it springs back
+  pullX: number;
+  pullY: number;
+  pullVX: number;
+  pullVY: number;
+  fromX: number; // pull at the start of this step, for smooth motion within it
+  fromY: number;
+  held: boolean;
+  aimX: number;
+  aimY: number;
 }
 
 /** A bubble that has just burst; the renderer animates it from `age`. */
@@ -147,6 +175,8 @@ export const N = 15;
 export const HEAD_R = 13;
 const CELL = 150;
 const SUBSTEPS = 8;
+const SNAP_K = 15 * 15; // spring that returns a released bubble (15 rad/s)
+const SNAP_C = 2 * 0.2 * 15; // lightly damped, so it overshoots and rings
 const SURGE_RISE = 0.24; // seconds a bumper takes to swell
 const SURGE_FALL = 0.75; // seconds it takes to settle back
 export const SURGE_SIZE = 0.34; // how much bigger it gets at full swell
@@ -181,6 +211,14 @@ export class Sim {
   private lastLoad = new Map<Bubble, number>();
   private airTime = 0;
   private shiverGap = 0;
+  private laneX = 0;
+  private pulled = new Set<Bubble>();
+  private subF = 1;
+  /** Bubbles the player may still pop by tapping this round. */
+  popsLeft = 0;
+  private armPhase = 0;
+  private legPhase = 0;
+  private endPhase = 0;
   private stamp = 0;
   private bumps = new Map<Bubble, number>();
   private lastShiver: Bubble | null = null;
@@ -192,7 +230,7 @@ export class Sim {
   private mins: MinDist[] = [];
   joints: Joint[] = [];
   private contacts: Contact[] = [];
-  private cells = new Map<string, Bubble | null>();
+  private cells = new Map<string, Bubble[]>();
   near: Bubble[] = [];
   time = 0;
   grabbed = -1;
@@ -220,6 +258,10 @@ export class Sim {
     };
     for (let i = 0; i < N; i++) this.w[i] = 1 / mass[i];
     this.air.fill(1);
+    this.popsLeft = this.tuning.tapPops;
+    this.armPhase = hash(3, 5, this.seed, 21) * Math.PI * 2;
+    this.legPhase = hash(3, 5, this.seed, 22) * Math.PI * 2;
+    this.endPhase = hash(3, 5, this.seed, 23) * Math.PI * 2;
     this.air[P.elbowL] = 1.3; this.air[P.handL] = 1.5;
     this.air[P.elbowR] = 0.8; this.air[P.handR] = 0.75;
     this.air[P.kneeL] = 0.8; this.air[P.footL] = 0.7;
@@ -301,44 +343,89 @@ export class Sim {
 
   // ---- bubbles: an endless field, generated per grid cell from a hash ----
 
-  private bubbleAt(ix: number, iy: number): Bubble | null {
+  private make(key: string, x: number, y: number, r: number, hue: number, bumperRoll: number): Bubble | null {
+    // keep the spawn area clear so she starts in free fall
+    if (Math.hypot(x, y + 120) <= r + 150) return null;
+    const bumper = r > 30 && r < 95 && bumperRoll < this.tuning.bumperChance;
+    return { key, x, y, r, hue, wob: 0, wobV: 0, nx: 0, ny: 1, bumper, flash: 0, cool: 0, surge: -1, swell: 0, mark: -1, popped: false,
+      ox: 0, oy: 0, shT: -1, shA: 0, shDx: 1, shDy: 0, shNext: 2 + Math.random() * 12,
+      pullX: 0, pullY: 0, pullVX: 0, pullVY: 0, fromX: 0, fromY: 0, held: false, aimX: 0, aimY: 0 };
+  }
+
+  /** The bubbles that belong to one grid cell: none, one, or one with a
+   *  companion sitting close beside it. */
+  private bubblesAt(ix: number, iy: number): Bubble[] {
     const key = ix + "," + iy;
     const hit = this.cells.get(key);
     if (hit !== undefined) return hit;
-    let b: Bubble | null = null;
-    if (hash(ix, iy, this.seed, 1) < this.chanceAt(iy * CELL)) {
-      const r = this.tuning.bubbleMin + 128 * Math.pow(hash(ix, iy, this.seed, 4), 2.3);
-      const x = (ix + hash(ix, iy, this.seed, 2)) * CELL;
-      const y = (iy + hash(ix, iy, this.seed, 3)) * CELL;
-      // keep the spawn area clear so she starts in free fall
-      if (Math.hypot(x, y + 120) > r + 150) {
-        const bumper = r > 30 && r < 95 && hash(ix, iy, this.seed, 6) < this.tuning.bumperChance;
-        b = { key, x, y, r, hue: hash(ix, iy, this.seed, 5), wob: 0, wobV: 0, nx: 0, ny: 1, bumper, flash: 0, cool: 0, surge: -1, swell: 0, mark: -1, popped: false,
-          ox: 0, oy: 0, shT: -1, shA: 0, shDx: 1, shDy: 0, shNext: 2 + Math.random() * 12 };
+    const out: Bubble[] = [];
+    const T = this.tuning, h = (salt: number) => hash(ix, iy, this.seed, salt);
+    if (h(1) < this.chanceAt(iy * CELL, (ix + 0.5) * CELL)) {
+      const band = this.bandAt(iy * CELL);
+      // bands hold more of the big ones
+      const r = T.bubbleMin + 128 * Math.pow(h(4), 2.4 - 0.6 * band);
+      const x = (ix + h(2)) * CELL, y = (iy + h(3)) * CELL;
+      const b = this.make(key, x, y, r, h(5), h(6));
+      if (b) {
+        out.push(b);
+        // Companions: bubbles tend to come in pairs, most of all out in the
+        // open clearings, so even a long fall keeps meeting little clusters.
+        // The gap between the two runs from just touching to about her width.
+        if (h(40) < T.companionChance * (1 - 0.6 * band)) {
+          const r2 = T.bubbleMin + 110 * Math.pow(h(41), 2.2);
+          const ang = h(42) * Math.PI * 2;
+          const d = r + r2 + (-8 + 70 * h(43));
+          const c = this.make(key + ",c", x + Math.cos(ang) * d, y + Math.sin(ang) * d * 0.8, r2, h(44), h(45));
+          if (c) out.push(c);
+        }
       }
     }
-    this.cells.set(key, b);
-    return b;
+    this.cells.set(key, out);
+    return out;
   }
 
-  /** Bubbles thin out near the top and thicken with depth, levelling off so
-   *  there is never a solid floor. */
-  chanceAt(y: number): number {
+  /** 0..1: how deep inside an obstruction band this depth is. Bands and the
+   *  clearings between them come at irregular intervals; the first stretch
+   *  below the start is always clear. */
+  bandAt(y: number): number {
+    const L = this.tuning.bandLength;
+    if (y <= 0) return 0;
+    const u = y / L, i0 = Math.floor(u), f = u - i0;
+    const a = hash(i0, 77, this.seed, 31), b = hash(i0 + 1, 77, this.seed, 31);
+    const n = a + (b - a) * f * f * (3 - 2 * f); // smooth noise along depth
+    const sm = (lo: number, hi: number, v: number) => { const t = Math.min(1, Math.max(0, (v - lo) / (hi - lo))); return t * t * (3 - 2 * t); };
+    return sm(0.36, 0.88, n) * sm(1200, 4200, y);
+  }
+
+  /** Chance of a bubble at this depth: sparse in the clearings, thick in the
+   *  bands, and the bands get heavier the deeper she goes, up to a cap that
+   *  never forms a solid floor. */
+  chanceAt(y: number, x?: number): number {
     const T = this.tuning;
     if (T.bubbleChance <= 0) return 0;
-    const k = y <= 0 ? 0 : 1 - Math.exp(-y / T.densityDepth);
-    return T.bubbleChance + (T.bubbleChanceDeep - T.bubbleChance) * k;
+    // Bubbles favour the line she is falling along (the middle of the
+    // screen) and thin out toward the sides, so more of them end up in her
+    // way. Decided when a patch of the field first comes into being.
+    let lane = 1;
+    if (x !== undefined && T.centerBias > 0) {
+      const d = (x - this.laneX) / T.centerWidth;
+      lane = 1 - 0.5 * T.centerBias + 1.5 * T.centerBias * Math.exp(-d * d);
+    }
+    const deep = y <= 0 ? 0 : 1 - Math.exp(-y / T.densityDepth);
+    const thick = T.bandChance + (T.bubbleChanceDeep - T.bandChance) * deep;
+    return Math.min(0.52, (T.bubbleChance + (thick - T.bubbleChance) * this.bandAt(y)) * lane);
   }
 
   bubblesIn(x0: number, y0: number, x1: number, y1: number, out: Bubble[] = []): Bubble[] {
     out.length = 0;
-    const m = 150; // max radius reach
+    const m = 470; // furthest a cell's bubbles (with a companion) can reach from it
     const ix0 = Math.floor((x0 - m) / CELL), ix1 = Math.floor((x1 + m) / CELL);
     const iy0 = Math.floor((y0 - m) / CELL), iy1 = Math.floor((y1 + m) / CELL);
     for (let iy = iy0; iy <= iy1; iy++) {
       for (let ix = ix0; ix <= ix1; ix++) {
-        const b = this.bubbleAt(ix, iy);
-        if (b && !b.popped && b.y - b.r > this.ceiling && b.x + b.r > x0 && b.x - b.r < x1 && b.y + b.r > y0 && b.y - b.r < y1) out.push(b);
+        for (const b of this.bubblesAt(ix, iy)) {
+          if (!b.popped && b.y - b.r > this.ceiling && b.x + b.r > x0 && b.x - b.r < x1 && b.y + b.r > y0 && b.y - b.r < y1) out.push(b);
+        }
       }
     }
     return out;
@@ -346,10 +433,10 @@ export class Sim {
 
   private prune(cx: number, cy: number) {
     if (this.cells.size < 4000) return;
-    for (const [key, b] of this.cells) {
+    for (const [key, list] of this.cells) {
       const [ix, iy] = key.split(",").map(Number);
       if (Math.abs(ix * CELL - cx) > 3000 || Math.abs(iy * CELL - cy) > 3000) {
-        if (!b || (!b.popped && Math.abs(b.wob) < 1e-3)) this.cells.delete(key);
+        if (list.every((b) => !b.popped && Math.abs(b.wob) < 1e-3)) this.cells.delete(key);
       }
     }
   }
@@ -416,6 +503,27 @@ export class Sim {
     const h = dt / SUBSTEPS;
     const h2 = h * h;
 
+    // Which side is "heavier" drifts slowly back and forth, arms and legs on
+    // different clocks, so the limb that leads the fall keeps changing and
+    // she turns over instead of settling into one attitude. Heavier here
+    // means a little more mass and a good deal less air drag, and it is the
+    // drag that decides which limb sinks first.
+    const TAU = Math.PI * 2;
+    const arm = Math.sin((this.time * TAU) / T.armSwapEvery + this.armPhase);
+    const leg = Math.sin((this.time * TAU) / T.legSwapEvery + this.legPhase);
+    const set = (i: number, mass: number, dm: number, air: number, da: number, k: number) => {
+      this.w[i] = 1 / (mass + dm * k);
+      this.air[i] = air - da * k;
+    };
+    set(P.elbowL, 0.61, 0.07, 1.05, 0.28, arm); set(P.handL, 0.405, 0.065, 1.12, 0.4, arm);
+    set(P.elbowR, 0.61, 0.07, 1.05, 0.28, -arm); set(P.handR, 0.405, 0.065, 1.12, 0.4, -arm);
+    // A third, slower clock shifts drag between her top half and her legs, so
+    // over time she rolls from feet-first toward head-first and back.
+    const end = Math.sin((this.time * TAU) / T.endSwapEvery + this.endPhase) * 0.34;
+    set(P.kneeL, 1.0, 0.1, 1.0 + end, 0.22, leg); set(P.footL, 0.6, 0.08, 1.05 + end, 0.38, leg);
+    set(P.kneeR, 1.0, 0.1, 1.0 + end, 0.22, -leg); set(P.footR, 0.6, 0.08, 1.05 + end, 0.38, -leg);
+    this.air[P.head] = 1 - end; this.air[P.neck] = 1 - end; this.air[P.chest] = 1 - end * 0.6;
+
     // breathing: the torso links slowly lengthen and shorten
     const breath = 1 + T.breath * Math.sin((this.time * 2 * Math.PI) / 3.8);
     for (const l of this.links) if (l.breathes) l.len = l.rest * breath;
@@ -424,6 +532,7 @@ export class Sim {
     // so above her deepest point is gone for good, so carrying her back up
     // leads into open, bubble-free sky.
     const cy = this.center().y;
+    this.laneX = this.center().x;
     if (cy > this.deepest) this.deepest = cy;
     this.ceiling = this.deepest - T.skyGap;
 
@@ -435,6 +544,29 @@ export class Sim {
     }
     this.bubblesIn(x0 - 60, y0 - 60, x1 + 60, y1 + 60, this.near);
 
+    // Rubber-band bubbles: a held one follows the finger on a stretchy
+    // leash; a released one whips back past its home and rings to rest.
+    for (const b of this.pulled) {
+      b.fromX = b.pullX; b.fromY = b.pullY;
+      if (b.held) {
+        // ease toward the finger so a jerky drag still moves it smoothly
+        const k = 1 - Math.exp(-30 * dt);
+        const nx = b.pullX + (b.aimX - b.pullX) * k, ny = b.pullY + (b.aimY - b.pullY) * k;
+        b.pullVX = (nx - b.pullX) / dt; b.pullVY = (ny - b.pullY) / dt;
+        b.pullX = nx; b.pullY = ny;
+      } else {
+        b.pullVX += (-SNAP_K * b.pullX - SNAP_C * b.pullVX) * dt;
+        b.pullVY += (-SNAP_K * b.pullY - SNAP_C * b.pullVY) * dt;
+        b.pullX += b.pullVX * dt; b.pullY += b.pullVY * dt;
+        if (Math.hypot(b.pullX, b.pullY) < 0.3 && Math.hypot(b.pullVX, b.pullVY) < 8) {
+          b.pullX = b.pullY = b.pullVX = b.pullVY = b.fromX = b.fromY = 0;
+          this.pulled.delete(b);
+          continue;
+        }
+      }
+      if (!b.popped && !this.near.includes(b)) this.near.push(b); // it may have been dragged over to her
+    }
+
     const dragK = Math.exp(-T.drag * h);
     const hairK = Math.exp(-9 * h);
     const softC = T.bubbleSoftness / h2;
@@ -443,6 +575,7 @@ export class Sim {
 
     for (let s = 0; s < SUBSTEPS; s++) {
       this.stamp++;
+      this.subF = (s + 1) / SUBSTEPS;
       // integrate
       for (let i = 0; i < N; i++) {
         this.vy[i] += T.gravity * h;
@@ -654,6 +787,46 @@ export class Sim {
     this.prune(c.x, c.y);
   }
 
+  /** The topmost bubble under a world point, or null. */
+  bubbleUnder(wx: number, wy: number): Bubble | null {
+    const list = this.bubblesIn(wx - 1, wy - 1, wx + 1, wy + 1);
+    for (const b of this.pulled) if (!list.includes(b) && !b.popped) list.push(b);
+    let best: Bubble | null = null;
+    for (const b of list) {
+      if (Math.hypot(wx - (b.x + b.ox + b.pullX), wy - (b.y + b.oy + b.pullY)) <= b.r) best = b;
+    }
+    return best;
+  }
+
+  /** Take hold of a bubble. Follow with pullBubble() each frame, then letGo(). */
+  hold(b: Bubble) {
+    b.held = true; b.aimX = b.pullX; b.aimY = b.pullY;
+    this.pulled.add(b);
+  }
+
+  /** Stretch a held bubble by (dx, dy) from its home. It resists more the
+   *  further it goes and can't be dragged right away. */
+  pullBubble(b: Bubble, dx: number, dy: number) {
+    const d = Math.hypot(dx, dy);
+    if (d < 1e-6) { b.aimX = 0; b.aimY = 0; return; }
+    const max = Math.min(150, b.r * 1.1 + 40);
+    const m = max * (1 - Math.exp(-d / max));
+    b.aimX = (dx / d) * m; b.aimY = (dy / d) * m;
+  }
+
+  letGo(b: Bubble) {
+    b.held = false;
+  }
+
+  /** A tap: pops the bubble if the player has pops left this round,
+   *  otherwise it just gets a firm jiggle. Returns true if it popped. */
+  tapPop(b: Bubble): boolean {
+    if (this.popsLeft <= 0) { this.shiver(b, 4); return false; }
+    this.popsLeft--;
+    this.pop(b);
+    return true;
+  }
+
   /** Start a shiver: about half a second of quick, fading side-to-side jiggle. */
   shiver(b: Bubble, size: number) {
     const a = Math.random() * Math.PI * 2;
@@ -691,7 +864,9 @@ export class Sim {
 
   pop(b: Bubble) {
     b.popped = true;
-    this.pops.push({ x: b.x, y: b.y, r: b.r, hue: b.hue, age: 0 });
+    b.held = false;
+    this.pulled.delete(b);
+    this.pops.push({ x: b.x + b.pullX, y: b.y + b.pullY, r: b.r, hue: b.hue, age: 0 });
     const i = this.near.indexOf(b);
     if (i >= 0) this.near.splice(i, 1);
     // a small puff of air nudges her as it goes
@@ -754,7 +929,8 @@ export class Sim {
 
   private collide(a: number, b: number, radius: number, bub: Bubble, softC: number, g: number) {
     const ax = this.x[a], ay = this.y[a];
-    const bx = bub.x + bub.ox, by = bub.y + bub.oy;
+    const bx = bub.x + bub.ox + bub.fromX + (bub.pullX - bub.fromX) * this.subF;
+    const by = bub.y + bub.oy + bub.fromY + (bub.pullY - bub.fromY) * this.subF;
     const t = a === b ? 0 : segT(ax, ay, this.x[b], this.y[b], bx, by);
     const qx = ax + (this.x[b] - ax) * t, qy = ay + (this.y[b] - ay) * t;
     let dx = qx - bx, dy = qy - by;
